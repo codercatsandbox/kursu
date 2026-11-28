@@ -110,7 +110,9 @@ test('günlük kayıt ders ve eğitim loglarını birlikte saklar', () => {
   assert.equal(saved.logs.length, 2);
   assert.equal(saved.logs.reduce((sum, l) => sum + l.minutes, 0), 135);
   assert.equal(getDay('2026-10-28').logs.length, 2);
-  assert.ok(getStats(30).range.minutes >= 135);
+  // Sabit tarihli kayıt bugünden geride kaldıkça 30 günlük pencereden düşmesin.
+  const daysSince = Math.ceil((Date.now() - Date.parse('2026-10-28T00:00:00')) / 86400000) + 1;
+  assert.ok(getStats(Math.max(30, daysSince)).range.minutes >= 135);
   assert.equal(getSummary('2026-10-28').day.note, 'Test günü.');
 });
 
