@@ -4,7 +4,7 @@ import { homedir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { HttpError, backfillMaterials, db, todayISO, upsertExternalAssessment, upsertExternalCourse } from '../db.js';
-import { notifyDeadlines, notifyNewMaterials } from './bildirim.js';
+import { notifyDeadlines, notifyForumPosts, notifyNewMaterials } from './bildirim.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const CONFIG_PATH = process.env.AYBUZEM_CONFIG_PATH
@@ -341,6 +341,52 @@ function assignmentGradeMap(data) {
   return map;
 }
 
+function stripHtml(value) {
+  return decodeHtmlEntities(String(value || '').replace(/<br\s*\/?>/gi, '\n').replace(/<[^>]+>/g, ' ').replace(/&nbsp;/gi, ' '))
+    .replace(/[ \t]+/g, ' ')
+    .replace(/\s*\n\s*/g, '\n')
+    .trim();
+}
+
+// Ders forumlarındaki (Duyurular + hocanın açtığı genel forumlar) tartışma başlıklarını çeker.
+// Salt okunur: mod_forum_get_forum_discussions okundu bilgisini değiştirmez.
+export async function syncForumDiscussions(baseUrl, token, sourceId, localCourses, courses) {
+  const courseIds = (Array.isArray(courses) ? courses : []).map((c) => Number(c.id));
+  if (!courseIds.length) return { forums: 0, discussions: 0 };
+  const codes = new Map((Array.isArray(courses) ? courses : []).map((c) => [Number(c.id), courseCode(c)]));
+  const forums = await callWs(baseUrl, token, 'mod_forum_get_forums_by_courses', { courseids: courseIds });
+  let discussions = 0;
+  for (const forum of Array.isArray(forums) ? forums : []) {
+    if (!Number(forum.numdiscussions)) continue;
+    const data = await callWs(baseUrl, token, 'mod_forum_get_forum_discussions', {
+      forumid: forum.id,
+      sortorder: -1,
+      page: 0,
+      perpage: 20,
+    });
+    for (const d of data?.discussions || []) {
+      const local = localCourses.get(Number(forum.course));
+      upsertSyncItem(sourceId, `forum:${d.discussion}`, 'forum_discussion', local?.id ?? null, {
+        discussion: d.discussion,
+        forum_id: forum.id,
+        forum_name: forum.name,
+        forum_type: forum.type,
+        course_external_id: forum.course,
+        course_code: local?.code || codes.get(Number(forum.course)) || null,
+        subject: d.subject || d.name || '',
+        message: stripHtml(d.message).slice(0, 2000),
+        author: d.userfullname || '',
+        created: unixToLocal(d.created),
+        modified: unixToLocal(d.timemodified),
+        num_replies: Number(d.numreplies) || 0,
+        url: `${baseUrl}/mod/forum/discuss.php?d=${d.discussion}`,
+      });
+      discussions += 1;
+    }
+  }
+  return { forums: Array.isArray(forums) ? forums.length : 0, discussions };
+}
+
 export async function syncAybuzem() {
   const config = await readConfig();
   if (!config?.username) {
@@ -459,15 +505,27 @@ export async function syncAybuzem() {
       upsertSyncItem(source.id, `event:${event.id}`, 'event', null, event);
     }
 
+    let forumSummary = { forums: 0, discussions: 0 };
+    try {
+      forumSummary = await syncForumDiscussions(baseUrl, token, source.id, localCourses, courses);
+    } catch (err) {
+      contentSummary.errors.push(`Forum duyuruları: ${err.message}`);
+    }
+
     db.prepare(`
       UPDATE sync_sources SET last_sync_at = datetime('now'), status = 'ok', message = ?
        WHERE id = ?
-    `).run(`${courses?.length ?? 0} ders, ${assignments.length} ödev, ${events?.events?.length ?? 0} etkinlik, ${contentSummary.files} içerik dosyası`, source.id);
+    `).run(`${courses?.length ?? 0} ders, ${assignments.length} ödev, ${events?.events?.length ?? 0} etkinlik, ${contentSummary.files} içerik dosyası, ${forumSummary.discussions} forum başlığı`, source.id);
 
     try {
       await notifyNewMaterials();
     } catch (err) {
       console.error(`  Kürsü yeni materyal bildirimi gönderilemedi: ${err.message}`);
+    }
+    try {
+      await notifyForumPosts();
+    } catch (err) {
+      console.error(`  Kürsü forum bildirimi gönderilemedi: ${err.message}`);
     }
     try {
       await notifyDeadlines();
@@ -481,6 +539,7 @@ export async function syncAybuzem() {
       matchedCourses: localCourses.size,
       assignments: assignments.length,
       events: events?.events?.length ?? 0,
+      forum: forumSummary,
       content: contentSummary,
       syncedAt: new Date().toISOString(),
     };
