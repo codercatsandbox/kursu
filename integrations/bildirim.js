@@ -6,7 +6,9 @@ import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const DB_PATH = path.join(__dirname, '..', 'data', 'kursu.db');
+const DB_PATH = process.env.DB_PATH
+  ? path.resolve(process.env.DB_PATH)
+  : path.join(__dirname, '..', 'data', 'kursu.db');
 const STATE_DIR = path.join(os.homedir(), '.local', 'state');
 const STATE_PATH = process.env.KURSU_BILDIRIM_STATE || path.join(STATE_DIR, 'kursu-bildirim.json');
 const ICON = path.join(os.homedir(), '.local', 'share', 'icons', 'kursu.png');
@@ -207,4 +209,70 @@ export function notifyDeadlines({ dryRun = false, days = 3 } = {}) {
     writeState(state);
   }
   return { ok: true, notified: included.length, today: todayItems.length, upcoming: upcomingItems.length };
+}
+
+const FORUM_SEEN_LIMIT = 1000;
+
+function oneLine(text, max) {
+  const clean = String(text || '').replace(/\s+/g, ' ').trim();
+  return clean.length > max ? `${clean.slice(0, max - 1)}…` : clean;
+}
+
+// Saf fonksiyon: yeni forum başlıklarını ve bildirim metnini üretir (test edilebilir).
+// İlk çalıştırmada (seen yok) mevcut başlıklar sessizce "görüldü" sayılır.
+export function buildForumNotification(rows, seenIds) {
+  const firstRun = !Array.isArray(seenIds);
+  const seen = new Set(firstRun ? [] : seenIds.map(String));
+  const fresh = firstRun ? [] : rows.filter((row) => !seen.has(String(row.external_id)));
+  const nextSeen = [...new Set([...rows.map((row) => String(row.external_id)), ...seen])].slice(0, FORUM_SEEN_LIMIT);
+  if (!fresh.length) return { fresh, nextSeen, firstRun, title: null, body: null };
+
+  const items = fresh.map((row) => ({ ...JSON.parse(row.payload_json || '{}'), code: row.code }));
+  const isNews = (item) => item.forum_type === 'news';
+  const label = items.every(isNews) ? 'duyuru' : 'forum mesajı';
+  const title = `Kürsü · ${items.length} yeni ${label}`;
+  let body;
+  if (items.length === 1) {
+    const [item] = items;
+    const head = `${item.code || item.course_code || 'Ders'} · ${item.subject}`;
+    const by = item.author ? ` — ${item.author}` : '';
+    body = `${head}${by}\n${oneLine(item.message, 220)}`;
+  } else {
+    body = items.slice(0, 5)
+      .map((item) => `• ${item.code || item.course_code || 'Ders'} · ${oneLine(item.subject, 70)}`)
+      .join('\n') + (items.length > 5 ? `\n… ve ${items.length - 5} başlık daha` : '');
+  }
+  return { fresh, nextSeen, firstRun, title, body };
+}
+
+export function notifyForumPosts({ dryRun = false } = {}) {
+  const db = openDb();
+  const rows = db.prepare(`
+    SELECT s.external_id, s.payload_json, c.code
+      FROM sync_items s
+      LEFT JOIN courses c ON c.id = s.course_id
+     WHERE s.kind = 'forum_discussion'
+     ORDER BY json_extract(s.payload_json, '$.created') DESC, s.id DESC
+  `).all();
+  db.close();
+
+  const state = readState();
+  const result = buildForumNotification(rows, state.forumSeen);
+  if (result.firstRun) {
+    if (!dryRun) {
+      state.forumSeen = result.nextSeen;
+      writeState(state);
+    }
+    return { ok: true, notified: 0, reason: 'ilk çalıştırma', known: rows.length };
+  }
+  if (!result.fresh.length) return { ok: true, notified: 0 };
+
+  if (!sendNotification(result.title, result.body, 'normal', dryRun)) {
+    return { ok: false, notified: 0, reason: 'bildirim gönderilemedi' };
+  }
+  if (!dryRun) {
+    state.forumSeen = result.nextSeen;
+    writeState(state);
+  }
+  return { ok: true, notified: result.fresh.length };
 }
