@@ -48,11 +48,12 @@ Testler geçici bir SQLite dosyası kullanır; `data/kursu.db` dosyasına dokunm
 
 ## Bildirimler
 
-Yeni AYBÜZEM materyalleri ve yaklaşan sınav/teslim tarihleri masaüstü bildirimi olarak gösterilir. Kontrol, her 30 dakikalık AYBÜZEM senkronundan sonra çalışır; 08:30'daki systemd timer'ı senkron çalışmadığında emniyet ağı olarak aynı kontrolü yapar. Linux'ta `notify-send` (libnotify) gerekir.
+Yeni AYBÜZEM materyalleri, ders forumlarındaki yeni duyurular ve yaklaşan sınav/teslim tarihleri masaüstü bildirimi olarak gösterilir. Forum başlıkları `mod_forum_get_forum_discussions` ile salt okunur çekilir (AYBÜZEM'deki okundu durumu değişmez); ilk çalıştırmada mevcut başlıklar sessizce "görüldü" sayılır, sonra yalnızca yeni başlıklar bildirilir. Kontrol, her 30 dakikalık AYBÜZEM senkronundan sonra çalışır; 08:30'daki systemd timer'ı senkron çalışmadığında emniyet ağı olarak aynı kontrolü yapar. Linux'ta `notify-send` (libnotify) gerekir.
 
 ```bash
 node scripts/bildirim.js --materials --dry-run
 node scripts/bildirim.js --deadlines --dry-run
+node scripts/bildirim.js --forum --dry-run
 ```
 
 ## Veri
